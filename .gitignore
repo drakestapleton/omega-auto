@@ -1,0 +1,8 @@
+build/
+work/
+.omega-auto-cache/
+bench-4k5m-out/
+*.tmp
+*.pyc
+__pycache__/
+.DS_Store

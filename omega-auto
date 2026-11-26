@@ -1,0 +1,1918 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# omega-auto — Zero-Config Universal Front Door to the Omega Optimizer Fleet
+# Works out of the box on macOS, Linux x86-64, Linux ARM64, DGX Spark,
+# Steam Deck / SteamOS, and WSL2 with zero manual setup.
+
+set -eu
+
+REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export OMEGA_AUTO_REPO_DIR="$REPO_DIR"
+
+# ---------------------------------------------------------------------------
+# 1. Auto-discover & auto-compile Pure Seeded OM-2 Brain (om/omega_auto_brain.om)
+# ---------------------------------------------------------------------------
+OS_UNAME=$(uname -s 2>/dev/null || echo unknown)
+ARCH_UNAME=$(uname -m 2>/dev/null || echo unknown)
+
+find_omc() {
+    for cand in \
+        "${OMEGA_OMC:-}" \
+        "$REPO_DIR/../omega-mv/seed/out/omc" \
+        "$HOME/canon/omega-mv/seed/out/omc" \
+        "$HOME/omega-mv/seed/out/omc"
+    do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+BRAIN_SRC="$REPO_DIR/om/omega_auto_brain.om"
+BRAIN_BIN=""
+BRAIN_MODE="PORTABLE_MIRROR (pure-OM native when omc available)"
+OMC_FOUND=""
+
+if OMC_FOUND=$(find_omc 2>/dev/null); then
+    export OMEGA_AUTO_OMC_PATH="$OMC_FOUND"
+else
+    export OMEGA_AUTO_OMC_PATH=""
+fi
+
+if [ -n "${OMEGA_BRAIN_BIN:-}" ] && [ -x "${OMEGA_BRAIN_BIN:-}" ]; then
+    if "$OMEGA_BRAIN_BIN" selftest >/dev/null 2>&1; then
+        BRAIN_BIN="$OMEGA_BRAIN_BIN"
+        case "$ARCH_UNAME" in
+            x86_64|amd64) BRAIN_MODE="PURE_OM_NATIVE_X86_64" ;;
+            aarch64|arm64) BRAIN_MODE="PURE_OM_NATIVE_AARCH64" ;;
+            *) BRAIN_MODE="PURE_OM_NATIVE" ;;
+        esac
+    fi
+elif [ "$OS_UNAME" = "Linux" ] && [ -f "$BRAIN_SRC" ]; then
+    case "$ARCH_UNAME" in
+        x86_64|amd64)
+            PREBUILT="$REPO_DIR/build/omega_auto_brain.x86"
+            BIN_EXT="x86"
+            WANT_MODE="PURE_OM_NATIVE_X86_64"
+            ;;
+        aarch64|arm64)
+            PREBUILT="$REPO_DIR/build/omega_auto_brain.a64"
+            BIN_EXT="a64"
+            WANT_MODE="PURE_OM_NATIVE_AARCH64"
+            ;;
+        *)
+            PREBUILT=""
+            BIN_EXT=""
+            WANT_MODE=""
+            ;;
+    esac
+
+    # Reuse up-to-date prebuilt binary if valid
+    if [ -n "$PREBUILT" ] && [ -x "$PREBUILT" ] && [ ! "$BRAIN_SRC" -nt "$PREBUILT" ]; then
+        if "$PREBUILT" selftest >/dev/null 2>&1; then
+            BRAIN_BIN="$PREBUILT"
+            BRAIN_MODE="$WANT_MODE"
+        fi
+    fi
+
+    # Otherwise auto-compile cleanly from om/omega_auto_brain.om if omc is available
+    if [ -z "$BRAIN_BIN" ] && [ -n "$OMC_FOUND" ] && [ -n "$BIN_EXT" ]; then
+        CACHE_BIN_DIR="${OMEGA_AUTO_BIN_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/omega-auto/bin}"
+        if ! mkdir -p "$CACHE_BIN_DIR" 2>/dev/null; then
+            CACHE_BIN_DIR="/tmp/omega-auto-bin-$(id -u)"
+            mkdir -p "$CACHE_BIN_DIR"
+        fi
+        OUT_BIN="$CACHE_BIN_DIR/omega_auto_brain.$BIN_EXT"
+        NEED_BUILD=1
+        if [ -x "$OUT_BIN" ] && [ ! "$BRAIN_SRC" -nt "$OUT_BIN" ]; then
+            if "$OUT_BIN" selftest >/dev/null 2>&1; then
+                NEED_BUILD=0
+                BRAIN_BIN="$OUT_BIN"
+                BRAIN_MODE="$WANT_MODE"
+            fi
+        fi
+        if [ "$NEED_BUILD" = "1" ]; then
+            TMP_BIN="$OUT_BIN.tmp.$$"
+            if [ "$BIN_EXT" = "a64" ]; then
+                if "$OMC_FOUND" < "$BRAIN_SRC" > "$TMP_BIN" 2>/dev/null; then
+                    chmod +x "$TMP_BIN"
+                    if "$TMP_BIN" selftest >/dev/null 2>&1; then
+                        mv -f "$TMP_BIN" "$OUT_BIN"
+                        BRAIN_BIN="$OUT_BIN"
+                        BRAIN_MODE="$WANT_MODE"
+                    else
+                        rm -f "$TMP_BIN"
+                    fi
+                else
+                    rm -f "$TMP_BIN"
+                fi
+            elif [ "$BIN_EXT" = "x86" ] && command -v qemu-aarch64-static >/dev/null 2>&1; then
+                if { printf 'target x86linux\n'; cat "$BRAIN_SRC"; } | qemu-aarch64-static "$OMC_FOUND" > "$TMP_BIN" 2>/dev/null; then
+                    chmod +x "$TMP_BIN"
+                    if "$TMP_BIN" selftest >/dev/null 2>&1; then
+                        mv -f "$TMP_BIN" "$OUT_BIN"
+                        BRAIN_BIN="$OUT_BIN"
+                        BRAIN_MODE="$WANT_MODE"
+                    else
+                        rm -f "$TMP_BIN"
+                    fi
+                else
+                    rm -f "$TMP_BIN"
+                fi
+            fi
+        fi
+    fi
+fi
+
+export OMEGA_AUTO_BRAIN_BIN="$BRAIN_BIN"
+export OMEGA_AUTO_BRAIN_MODE="$BRAIN_MODE"
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: python3 is required to run omega-auto (stdlib only, zero external packages)." >&2
+    exit 1
+fi
+
+exec python3 - "$@" <<'__OMEGA_AUTO_PY__'
+# SPDX-License-Identifier: Apache-2.0
+import concurrent.futures
+import datetime
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+REPO_DIR = os.environ.get("OMEGA_AUTO_REPO_DIR", os.getcwd())
+BRAIN_BIN = os.environ.get("OMEGA_AUTO_BRAIN_BIN", "")
+BRAIN_MODE = os.environ.get(
+    "OMEGA_AUTO_BRAIN_MODE",
+    "PORTABLE_MIRROR (pure-OM native when omc available)",
+)
+OMC_PATH = os.environ.get("OMEGA_AUTO_OMC_PATH", "")
+
+# Mastering profiles (exact YouTube & Twitch standards)
+PROFILES = {
+    "youtube4k": {
+        "name": "YT_4K60_SDR",
+        "width": 3840,
+        "height": 2160,
+        "fps": 60,
+        "target_kbps": 68000,
+        "min_kbps": 8000,
+        "max_kbps": 110000,
+        "bit_depth": 8,
+        "color": "bt709",
+    },
+    "youtube4khdr": {
+        "name": "YT_4K60_HDR10",
+        "width": 3840,
+        "height": 2160,
+        "fps": 60,
+        "target_kbps": 85000,
+        "min_kbps": 10000,
+        "max_kbps": 135000,
+        "bit_depth": 10,
+        "color": "bt2020",
+    },
+    "youtube1440": {
+        "name": "YT_1440P60_SDR",
+        "width": 2560,
+        "height": 1440,
+        "fps": 60,
+        "target_kbps": 24000,
+        "min_kbps": 3000,
+        "max_kbps": 42000,
+        "bit_depth": 8,
+        "color": "bt709",
+    },
+    "youtube1080": {
+        "name": "YT_1080P60_SDR",
+        "width": 1920,
+        "height": 1080,
+        "fps": 60,
+        "target_kbps": 15000,
+        "min_kbps": 2000,
+        "max_kbps": 26000,
+        "bit_depth": 8,
+        "color": "bt709",
+    },
+    "twitch": {
+        "name": "TWITCH_1080P60",
+        "width": 1920,
+        "height": 1080,
+        "fps": 60,
+        "target_kbps": 8000,
+        "min_kbps": 2500,
+        "max_kbps": 12000,
+        "bit_depth": 8,
+        "color": "bt709",
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Exact 1:1 Portable Mirror of om/omega_auto_brain.om (integer water-filling)
+# ---------------------------------------------------------------------------
+def solve_waterfill_py(weights, target, lo, hi):
+    n = len(weights)
+    if n == 0 or n > 1024 or lo <= 0 or hi > 10000000 or target < lo or target > hi:
+        raise ValueError("REFUSED: invalid arguments or budget bounds")
+    w = []
+    for x in weights:
+        xi = int(x)
+        if xi < 0:
+            raise ValueError("REFUSED: negative weight")
+        w.append(xi)
+
+    max_w = max(w) if w else 0
+    while max_w > 10000:
+        for i in range(n):
+            if w[i] > 0:
+                w[i] >>= 1
+                if w[i] == 0:
+                    w[i] = 1
+        max_w >>= 1
+
+    state = [0] * n
+    alloc = [0] * n
+    rem_budget = target * n
+
+    for _ in range(2048):
+        free_idx = [i for i in range(n) if state[i] == 0]
+        if not free_idx:
+            break
+        sum_w = sum(w[i] for i in free_idx)
+        if sum_w == 0:
+            base, extra = divmod(rem_budget, len(free_idx))
+            for i in free_idx:
+                v = base + (1 if extra > 0 else 0)
+                if extra > 0:
+                    extra -= 1
+                alloc[i] = v
+                state[i] = 1
+            break
+
+        lo_t = lo * sum_w
+        hi_t = hi * sum_w
+        n_lo = n_hi = 0
+        e_lo = e_hi = 0
+        for i in free_idx:
+            lhs = rem_budget * w[i]
+            if lhs < lo_t:
+                n_lo += 1
+                e_lo += lo_t - lhs
+            elif lhs > hi_t:
+                n_hi += 1
+                e_hi += lhs - hi_t
+
+        if n_lo == 0 and n_hi == 0:
+            rems = {}
+            assigned = 0
+            for i in free_idx:
+                num = rem_budget * w[i]
+                q, r = divmod(num, sum_w)
+                alloc[i] = q
+                rems[i] = r
+                assigned += q
+            leftover = rem_budget - assigned
+            used = set()
+            while leftover > 0:
+                best_i = None
+                best_key = (-1, -1)
+                for i in free_idx:
+                    if i not in used and alloc[i] < hi:
+                        key = (rems[i], w[i])
+                        if best_i is None or key > best_key:
+                            best_i = i
+                            best_key = key
+                if best_i is None:
+                    break
+                alloc[best_i] += 1
+                used.add(best_i)
+                leftover -= 1
+            break
+
+        pin_lo = e_lo >= e_hi
+        pin_hi = e_hi >= e_lo
+        new_rb = rem_budget
+        for i in free_idx:
+            lhs = rem_budget * w[i]
+            if pin_lo and lhs < lo_t:
+                alloc[i] = lo
+                state[i] = 1
+                new_rb -= lo
+            elif pin_hi and lhs > hi_t:
+                alloc[i] = hi
+                state[i] = 2
+                new_rb -= hi
+        rem_budget = new_rb
+
+    return alloc
+
+
+def solve_convex_bitrate(weights, target, lo, hi):
+    n = len(weights)
+    if BRAIN_BIN and os.path.isfile(BRAIN_BIN) and os.access(BRAIN_BIN, os.X_OK):
+        payload = " ".join(str(int(w)) for w in weights) + "\n"
+        res = subprocess.run(
+            [BRAIN_BIN, "alloc-stdin", str(target), str(lo), str(hi)],
+            input=payload,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"omega_auto_brain refused (rc={res.returncode}): {res.stderr.strip()}"
+            )
+        alloc = [int(tok) for tok in res.stdout.split()]
+        if len(alloc) != n or sum(alloc) != target * n:
+            raise RuntimeError("omega_auto_brain invariant check failed")
+        return alloc
+    return solve_waterfill_py(weights, target, lo, hi)
+
+
+def build_rd_tier_grid(lo, hi, k_steps=6):
+    """Build K+1 logarithmic rate-distortion bitrate tiers spanning [lo, hi].
+    In H.264/HEVC/AV1, perceptual QP scales with log(bitrate), so geometric steps
+    give uniform perceptual spacing and strong cache stability across edits."""
+    if hi <= lo:
+        return [lo]
+    step_round = 500 if hi >= 8000 else 100
+    grid = []
+    for k in range(k_steps + 1):
+        val = lo * ((hi / float(lo)) ** (k / float(k_steps)))
+        q = int(round(val / step_round) * step_round)
+        q = max(lo, min(hi, q))
+        if not grid or q != grid[-1]:
+            grid.append(q)
+    grid[0] = lo
+    grid[-1] = hi
+    return grid
+
+
+def quantize_bitrate_tiers(raw_alloc, target, lo, hi):
+    grid = build_rd_tier_grid(lo, hi, k_steps=6)
+    tiers = []
+    for b in raw_alloc:
+        best = min(grid, key=lambda g: abs(math.log(max(1, b)) - math.log(max(1, g))))
+        tiers.append(best)
+    return tiers, grid
+
+
+# ---------------------------------------------------------------------------
+# Hardware Auto-Discovery & Real 1-Frame Live Encoder Probe (read-only)
+# ---------------------------------------------------------------------------
+def read_file_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def run_cmd_out(cmd, timeout=5):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode == 0:
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def find_vaapi_device():
+    for dev in ("/dev/dri/renderD128", "/dev/dri/renderD129"):
+        if os.path.exists(dev) and os.access(dev, os.R_OK | os.W_OK):
+            return dev
+    return ""
+
+
+def probe_single_encoder(ffmpeg_bin, enc, vaapi_dev=""):
+    """Live 1-frame encode test — never trusts `ffmpeg -encoders` alone!"""
+    cmd = [ffmpeg_bin, "-hide_banner", "-v", "error"]
+    if enc.endswith("_vaapi"):
+        if not vaapi_dev:
+            return False
+        cmd += [
+            "-vaapi_device", vaapi_dev,
+            "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.04",
+            "-frames:v", "1",
+            "-vf", "format=nv12,hwupload",
+            "-c:v", enc,
+            "-f", "null", "-",
+        ]
+    else:
+        cmd += [
+            "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.04",
+            "-frames:v", "1",
+            "-pix_fmt", "yuv420p",
+            "-c:v", enc,
+            "-f", "null", "-",
+        ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def probe_hardware(need_encoders=True):
+    sys_name = platform.system()
+    arch = platform.machine().lower()
+    cores = os.cpu_count() or 1
+    os_label = sys_name
+    os_detail = platform.platform()
+
+    cpu_model = ""
+    ram_gb = 0.0
+    gpu_list = []
+    thermal_str = "unavailable (read-only, hw_writes=0)"
+    silicon = "Generic " + arch
+    silicon_id = "generic"
+
+    if sys_name == "Darwin":
+        os_label = "macOS"
+        mac_ver = run_cmd_out(["sw_vers", "-productVersion"])
+        os_detail = f"macOS {mac_ver}" if mac_ver else "macOS"
+        cpu_model = run_cmd_out(["sysctl", "-n", "machdep.cpu.brand_string"]) or "Apple Silicon"
+        mem_b = run_cmd_out(["sysctl", "-n", "hw.memsize"])
+        if mem_b.isdigit():
+            ram_gb = round(int(mem_b) / (1024 ** 3), 1)
+        if "Apple M" in cpu_model or arch in ("arm64", "aarch64"):
+            silicon = f"{cpu_model} (Unified Memory + VideoToolbox Media Engine)"
+            silicon_id = "apple_silicon"
+        else:
+            silicon = f"macOS Intel ({cpu_model})"
+            silicon_id = "mac_intel"
+        sp_gpu = run_cmd_out(["system_profiler", "SPDisplaysDataType"], timeout=6)
+        for line in sp_gpu.splitlines():
+            if "Chipset Model:" in line:
+                gpu_list.append(line.split(":", 1)[1].strip())
+        batt = run_cmd_out(["pmset", "-g", "batt"])
+        if batt:
+            first = batt.splitlines()[0].strip()
+            thermal_str = f"{first} (read-only, hw_writes=0)"
+    else:
+        proc_ver = read_file_text("/proc/version")
+        os_rel = read_file_text("/etc/os-release")
+        dmi_prod = read_file_text("/sys/devices/virtual/dmi/id/product_name")
+        dmi_board = read_file_text("/sys/devices/virtual/dmi/id/board_name")
+        pretty = ""
+        for line in os_rel.splitlines():
+            if line.startswith("PRETTY_NAME="):
+                pretty = line.split("=", 1)[1].strip().strip('"')
+                break
+
+        if "microsoft" in proc_ver.lower() or "wsl" in proc_ver.lower():
+            os_label = "WSL2"
+            os_detail = f"WSL2 ({pretty or 'Linux'})"
+        elif "steamos" in os_rel.lower() or dmi_prod in ("Jupiter", "Galileo"):
+            os_label = "SteamOS"
+            os_detail = pretty or "SteamOS"
+        else:
+            os_label = "Linux"
+            os_detail = pretty or f"Linux {platform.release()}"
+
+        cpuinfo = read_file_text("/proc/cpuinfo")
+        for line in cpuinfo.splitlines():
+            if line.lower().startswith("model name") and ":" in line:
+                cpu_model = line.split(":", 1)[1].strip()
+                break
+        if not cpu_model and arch in ("aarch64", "arm64"):
+            lscpu = run_cmd_out(["lscpu"])
+            for line in lscpu.splitlines():
+                if line.startswith("Model name:") or line.startswith("Vendor ID:"):
+                    cpu_model = (cpu_model + " " + line.split(":", 1)[1].strip()).strip()
+        if not cpu_model:
+            cpu_model = f"{arch} CPU ({cores} logical threads)"
+
+        meminfo = read_file_text("/proc/meminfo")
+        for line in meminfo.splitlines():
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                ram_gb = round(kb / (1024 * 1024), 1)
+                break
+
+        # GPU detection
+        nv = run_cmd_out(
+            ["nvidia-smi", "--query-gpu=name,memory.total,temperature.gpu,power.draw",
+             "--format=csv,noheader"]
+        )
+        nv_therm = []
+        if nv:
+            for row in nv.splitlines():
+                parts = [p.strip() for p in row.split(",")]
+                if len(parts) >= 2:
+                    gpu_list.append(f"{parts[0]} ({parts[1]})")
+                if len(parts) >= 4:
+                    nv_therm.append(f"GPU {parts[2]}C / {parts[3]}")
+        else:
+            lspci = run_cmd_out(["lspci"])
+            for line in lspci.splitlines():
+                if any(k in line for k in ("VGA compatible", "3D controller", "Display controller")):
+                    gpu_list.append(line.split(":", 2)[-1].strip())
+
+        # Silicon classification
+        gpu_joined = " ".join(gpu_list)
+        if dmi_prod == "Galileo" or "Sephiroth" in cpu_model or "Custom APU 0932" in cpu_model:
+            silicon = "Steam Deck OLED (AMD Sephiroth 6nm, 4c/8t Zen 2, 15W envelope)"
+            silicon_id = "deck_oled"
+        elif dmi_prod == "Jupiter" or "Van Gogh" in cpu_model or "Custom APU 0405" in cpu_model:
+            silicon = "Steam Deck LCD (AMD Van Gogh 7nm, 4c/8t Zen 2, 15W envelope)"
+            silicon_id = "deck_lcd"
+        elif "GB10" in gpu_joined or ("X925" in cpu_model and arch in ("aarch64", "arm64")):
+            silicon = f"NVIDIA DGX Spark (Grace {cores}-core + GB10 Blackwell)"
+            silicon_id = "dgx_spark"
+        elif "X3D" in cpu_model:
+            silicon = f"AMD Ryzen X3D Dual-CCD V-Cache ({cpu_model})"
+            silicon_id = "ryzen_x3d"
+        elif os.path.isdir("/sys/devices/cpu_core") and os.path.isdir("/sys/devices/cpu_atom"):
+            silicon = f"Intel Hybrid P-Core/E-Core ({cpu_model})"
+            silicon_id = "intel_hybrid"
+        elif "Intel" in cpu_model and re.search(r"i[579]-1[2345]|Ultra", cpu_model):
+            silicon = f"Intel Hybrid P-Core/E-Core ({cpu_model})"
+            silicon_id = "intel_hybrid"
+        elif "AMD" in cpu_model or "Ryzen" in cpu_model or "EPYC" in cpu_model:
+            silicon = f"AMD x86-64 ({cpu_model})"
+            silicon_id = "amd_x86"
+        elif "Intel" in cpu_model:
+            silicon = f"Intel x86-64 ({cpu_model})"
+            silicon_id = "intel_x86"
+        elif arch in ("aarch64", "arm64"):
+            silicon = f"ARM64 Linux ({cpu_model})"
+            silicon_id = "arm64_linux"
+        else:
+            silicon = f"x86-64 Linux ({cpu_model})"
+            silicon_id = "generic_x86"
+
+        # Read-only thermal sensors
+        temps = []
+        tz_root = "/sys/class/thermal"
+        if os.path.isdir(tz_root):
+            for entry in sorted(os.listdir(tz_root)):
+                if entry.startswith("thermal_zone"):
+                    tval = read_file_text(os.path.join(tz_root, entry, "temp"))
+                    ttype = read_file_text(os.path.join(tz_root, entry, "type")) or entry
+                    if tval.lstrip("-").isdigit():
+                        c = int(tval) / 1000.0
+                        if 5.0 <= c <= 125.0:
+                            temps.append(f"{ttype}={c:.1f}C")
+                            if len(temps) >= 3:
+                                break
+        all_t = nv_therm + temps
+        if all_t:
+            thermal_str = ", ".join(all_t) + " (read-only, hw_writes=0)"
+
+    # Installed tools
+    ffmpeg_bin = shutil.which("ffmpeg") or ""
+    ffprobe_bin = shutil.which("ffprobe") or ""
+    tools = {
+        "ffmpeg": bool(ffmpeg_bin),
+        "ffprobe": bool(ffprobe_bin),
+        "steam": bool(shutil.which("steam") or os.path.exists("/usr/bin/steam")),
+        "obs": bool(shutil.which("obs") or os.path.isdir("/Applications/OBS.app")),
+        "torch": importlib.util.find_spec("torch") is not None,
+        "llama-cli": bool(shutil.which("llama-cli") or shutil.which("llama-server")),
+        "omc": bool(OMC_PATH),
+    }
+
+    # Live 1-frame encoder probe (parallelized, device-aware, never trusts -encoders list!)
+    vaapi_dev = find_vaapi_device() if sys_name != "Darwin" else ""
+    working_encoders = []
+    if need_encoders and ffmpeg_bin:
+        if sys_name == "Darwin":
+            candidates = ["hevc_videotoolbox", "h264_videotoolbox", "libx264", "libx265"]
+        else:
+            has_nv = bool(
+                shutil.which("nvidia-smi")
+                or os.path.exists("/dev/nvidiactl")
+                or os.path.exists("/dev/dxg")
+            )
+            candidates = []
+            if has_nv:
+                candidates += ["av1_nvenc", "hevc_nvenc", "h264_nvenc"]
+            if vaapi_dev:
+                candidates += ["hevc_vaapi", "h264_vaapi", "hevc_qsv", "h264_qsv"]
+            candidates += ["libx264", "libx265"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(candidates)))) as pool:
+            fmap = {enc: pool.submit(probe_single_encoder, ffmpeg_bin, enc, vaapi_dev) for enc in candidates}
+            for enc in candidates:
+                if fmap[enc].result():
+                    working_encoders.append(enc)
+
+    # Select fastest lossless-safe primary encoder + parallel LPT worker pool sizing
+    primary_encoder = "none"
+    is_hw_encoder = False
+    workers = 1
+    enc_threads = 1
+
+    # Prefer universal MP4-compatible high-speed HW encoders first
+    pref_order = [
+        "hevc_videotoolbox", "h264_videotoolbox",
+        "hevc_nvenc", "h264_nvenc", "av1_nvenc",
+        "hevc_vaapi", "h264_vaapi",
+        "hevc_qsv", "h264_qsv",
+        "libx264", "libx265",
+    ]
+    for enc in pref_order:
+        if enc in working_encoders:
+            primary_encoder = enc
+            break
+
+    if primary_encoder in ("hevc_videotoolbox", "h264_videotoolbox"):
+        is_hw_encoder = True
+        if any(tag in cpu_model for tag in ("Max", "Ultra", "Pro")):
+            workers = 4
+        else:
+            workers = 2
+        enc_threads = max(1, cores // workers)
+    elif primary_encoder.endswith("_nvenc"):
+        is_hw_encoder = True
+        workers = 4 if silicon_id == "dgx_spark" else 3
+        enc_threads = max(1, cores // workers)
+    elif primary_encoder.endswith("_vaapi") or primary_encoder.endswith("_qsv"):
+        is_hw_encoder = True
+        workers = 2
+        enc_threads = max(1, cores // workers)
+    elif primary_encoder in ("libx264", "libx265"):
+        is_hw_encoder = False
+        if cores <= 2:
+            workers = max(1, cores)
+            enc_threads = 1
+        elif cores <= 4:
+            workers = cores
+            enc_threads = 1
+        elif cores <= 12:
+            workers = max(2, cores // 2)
+            enc_threads = max(1, cores // workers)
+        else:
+            workers = min(8, max(4, cores // 2))
+            enc_threads = max(2, cores // workers)
+
+    return {
+        "os": os_label,
+        "os_detail": os_detail,
+        "arch": arch,
+        "silicon": silicon,
+        "silicon_id": silicon_id,
+        "cpu_model": cpu_model,
+        "cores": cores,
+        "ram_gb": ram_gb,
+        "gpus": gpu_list if gpu_list else ["none detected (CPU-only host)"],
+        "thermal_power": thermal_str,
+        "tools": tools,
+        "ffmpeg_bin": ffmpeg_bin,
+        "ffprobe_bin": ffprobe_bin,
+        "vaapi_dev": vaapi_dev,
+        "working_encoders": working_encoders,
+        "primary_encoder": primary_encoder,
+        "is_hw_encoder": is_hw_encoder,
+        "workers": workers,
+        "enc_threads": enc_threads,
+        "brain_mode": BRAIN_MODE,
+        "brain_bin": BRAIN_BIN or "python3-mirror",
+        "hw_writes": 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# MP4 Elementary Bitstream (mdat) Content-Addressed SHA-256 & Complexity Scan
+# ---------------------------------------------------------------------------
+def extract_mdat_sha256_and_size(path):
+    """Hash ONLY the raw elementary video payload inside MP4 `mdat` boxes so
+    identical GOPs at different timestamps (different `moov`/edit-list headers)
+    produce the EXACT same SHA-256 and fold automatically on cold & warm runs!"""
+    h = hashlib.sha256()
+    mdat_bytes = 0
+    with open(path, "rb") as f:
+        data = f.read()
+    pos = 0
+    n = len(data)
+    while pos + 8 <= n:
+        size, btype = struct.unpack(">I4s", data[pos:pos + 8])
+        hdr = 8
+        if size == 1 and pos + 16 <= n:
+            size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+            hdr = 16
+        elif size == 0:
+            size = n - pos
+        if size < hdr or pos + size > n:
+            break
+        if btype == b"mdat":
+            payload = data[pos + hdr:pos + size]
+            h.update(payload)
+            mdat_bytes += len(payload)
+        pos += size
+    if mdat_bytes == 0:
+        h.update(data)
+        mdat_bytes = n
+    return h.hexdigest(), mdat_bytes
+
+
+def ffprobe_video(ffprobe_bin, path):
+    cmd = [
+        ffprobe_bin, "-v", "error",
+        "-print_format", "json",
+        "-show_format", "-show_streams",
+        path,
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    info = json.loads(r.stdout)
+    vstream = None
+    has_audio = False
+    for st in info.get("streams", []):
+        if st.get("codec_type") == "video" and vstream is None:
+            vstream = st
+        elif st.get("codec_type") == "audio":
+            has_audio = True
+    if vstream is None:
+        raise RuntimeError(f"No video stream found in {path}")
+
+    width = int(vstream.get("width", 0))
+    height = int(vstream.get("height", 0))
+    r_fps = vstream.get("avg_frame_rate") or vstream.get("r_frame_rate") or "60/1"
+    try:
+        num, den = r_fps.split("/")
+        fps = float(num) / float(den) if float(den) != 0 else 60.0
+    except Exception:
+        fps = 60.0
+    if fps <= 0 or fps > 240:
+        fps = 60.0
+
+    dur_s = float(info.get("format", {}).get("duration") or vstream.get("duration") or 0.0)
+    nb_frames_raw = vstream.get("nb_frames")
+    if nb_frames_raw and str(nb_frames_raw).isdigit():
+        nb_frames = int(nb_frames_raw)
+    else:
+        nb_frames = int(round(dur_s * fps))
+    size_bytes = int(info.get("format", {}).get("size") or os.path.getsize(path))
+    bitrate_kbps = (size_bytes * 8.0 / 1000.0 / dur_s) if dur_s > 0 else 0.0
+    color_trc = vstream.get("color_transfer", "")
+    pix_fmt = vstream.get("pix_fmt", "yuv420p")
+    is_hdr = color_trc in ("smpte2084", "arib-std-b67") or "10" in pix_fmt
+
+    return {
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "duration": dur_s,
+        "nb_frames": nb_frames,
+        "size_bytes": size_bytes,
+        "bitrate_kbps": bitrate_kbps,
+        "pix_fmt": pix_fmt,
+        "color_trc": color_trc,
+        "is_hdr": is_hdr,
+        "has_audio": has_audio,
+    }
+
+
+def resolve_profile(profile_arg, src_info):
+    if profile_arg != "auto":
+        if profile_arg not in PROFILES:
+            raise ValueError(
+                f"Unknown profile '{profile_arg}'. Choose: auto, " + ", ".join(PROFILES.keys())
+            )
+        p = dict(PROFILES[profile_arg])
+        p["key"] = profile_arg
+        p["scale_to"] = (p["width"], p["height"]) if (
+            src_info["width"] != p["width"] or src_info["height"] != p["height"]
+        ) else None
+        return p
+
+    # Auto-select best profile from source resolution/HDR without upscaling small test clips
+    if src_info["height"] >= 2160:
+        key = "youtube4khdr" if src_info["is_hdr"] else "youtube4k"
+        p = dict(PROFILES[key])
+        p["key"] = key
+        p["scale_to"] = None
+        return p
+    if src_info["height"] >= 1440:
+        p = dict(PROFILES["youtube1440"])
+        p["key"] = "youtube1440"
+        p["scale_to"] = None
+        return p
+    if src_info["height"] >= 720:
+        p = dict(PROFILES["youtube1080"])
+        p["key"] = "youtube1080"
+        p["scale_to"] = None
+        return p
+
+    # Native sub-720p clip (e.g. fast test clips) — keep native geometry & clean convex bounds
+    return {
+        "key": "native_auto",
+        "name": f"NATIVE_{src_info['width']}x{src_info['height']}",
+        "width": src_info["width"],
+        "height": src_info["height"],
+        "fps": max(1, int(round(src_info["fps"]))),
+        "target_kbps": 4000,
+        "min_kbps": 600,
+        "max_kbps": 8000,
+        "bit_depth": 8,
+        "color": "bt709",
+        "scale_to": None,
+    }
+
+
+def build_encode_cmd(
+    ffmpeg_bin, in_path, out_path, encoder, preset, profile,
+    kbps, gop_frames, enc_threads, vaapi_dev=""
+):
+    max_kbps = int(round(kbps * 1.25))
+    vbv_kbps = int(round(kbps * 2.0))
+    if profile["key"] == "twitch":
+        max_kbps = kbps
+        vbv_kbps = kbps
+
+    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-v", "error"]
+    if encoder.endswith("_vaapi") and vaapi_dev:
+        cmd += ["-vaapi_device", vaapi_dev]
+    cmd += ["-i", in_path, "-an"]
+
+    vf_chain = []
+    if profile.get("scale_to"):
+        tw, th = profile["scale_to"]
+        vf_chain.append(f"scale={tw}:{th}:flags=lanczos")
+
+    # Map generic preset names to encoder-specific presets
+    eff_preset = preset
+    if eff_preset == "auto":
+        eff_preset = "fast" if encoder in ("libx264", "libx265") else "quality"
+
+    hdr10 = profile["bit_depth"] == 10
+    if encoder.endswith("_videotoolbox"):
+        if vf_chain:
+            cmd += ["-vf", ",".join(vf_chain)]
+        cmd += ["-c:v", encoder]
+        if encoder == "hevc_videotoolbox":
+            cmd += ["-tag:v", "hvc1"]
+            if hdr10:
+                cmd += ["-profile:v", "main10", "-pix_fmt", "p010le"]
+            else:
+                cmd += ["-pix_fmt", "yuv420p"]
+        else:
+            cmd += ["-pix_fmt", "yuv420p"]
+        cmd += [
+            "-b:v", f"{kbps}k",
+            "-maxrate", f"{max_kbps}k",
+            "-bufsize", f"{vbv_kbps}k",
+            "-g", str(gop_frames),
+        ]
+    elif encoder.endswith("_nvenc"):
+        if vf_chain:
+            cmd += ["-vf", ",".join(vf_chain)]
+        nv_p = {"ultrafast": "p1", "superfast": "p2", "fast": "p4", "medium": "p5", "quality": "p6"}.get(eff_preset, "p4")
+        cmd += ["-c:v", encoder, "-preset", nv_p, "-rc", "vbr"]
+        if encoder == "hevc_nvenc":
+            cmd += ["-tag:v", "hvc1"]
+            if hdr10:
+                cmd += ["-profile:v", "main10", "-pix_fmt", "p010le"]
+            else:
+                cmd += ["-pix_fmt", "yuv420p"]
+        else:
+            cmd += ["-pix_fmt", "p010le" if hdr10 and encoder == "av1_nvenc" else "yuv420p"]
+        cmd += [
+            "-b:v", f"{kbps}k",
+            "-maxrate", f"{max_kbps}k",
+            "-bufsize", f"{vbv_kbps}k",
+            "-g", str(gop_frames),
+            "-bf", "2",
+        ]
+    elif encoder.endswith("_vaapi"):
+        vf_chain.append("format=nv12,hwupload")
+        cmd += ["-vf", ",".join(vf_chain), "-c:v", encoder]
+        if encoder == "hevc_vaapi":
+            cmd += ["-tag:v", "hvc1"]
+        cmd += [
+            "-b:v", f"{kbps}k",
+            "-maxrate", f"{max_kbps}k",
+            "-bufsize", f"{vbv_kbps}k",
+            "-g", str(gop_frames),
+        ]
+    elif encoder.endswith("_qsv"):
+        if vf_chain:
+            cmd += ["-vf", ",".join(vf_chain)]
+        qsv_p = {"ultrafast": "veryfast", "superfast": "veryfast", "fast": "fast", "medium": "medium", "quality": "slow"}.get(eff_preset, "fast")
+        cmd += [
+            "-c:v", encoder, "-preset", qsv_p,
+            "-b:v", f"{kbps}k",
+            "-maxrate", f"{max_kbps}k",
+            "-bufsize", f"{vbv_kbps}k",
+            "-g", str(gop_frames),
+        ]
+    elif encoder == "libx265":
+        if vf_chain:
+            cmd += ["-vf", ",".join(vf_chain)]
+        x265_p = {"ultrafast": "ultrafast", "superfast": "superfast", "fast": "fast", "medium": "medium", "quality": "medium"}.get(eff_preset, "fast")
+        cmd += [
+            "-c:v", "libx265", "-preset", x265_p, "-tag:v", "hvc1",
+            "-x265-params", f"log-level=error:pools={enc_threads}:keyint={gop_frames}:min-keyint={gop_frames}:scenecut=0",
+            "-pix_fmt", "yuv420p10le" if hdr10 else "yuv420p",
+            "-b:v", f"{kbps}k",
+            "-maxrate", f"{max_kbps}k",
+            "-bufsize", f"{vbv_kbps}k",
+        ]
+    else:
+        # Universal libx264 closed-GOP mastering
+        if vf_chain:
+            cmd += ["-vf", ",".join(vf_chain)]
+        x264_p = {"ultrafast": "ultrafast", "superfast": "superfast", "fast": "fast", "medium": "medium", "quality": "slow"}.get(eff_preset, "fast")
+        cmd += [
+            "-c:v", "libx264", "-preset", x264_p,
+            "-threads", str(enc_threads),
+            "-pix_fmt", "yuv420p",
+            "-b:v", f"{kbps}k",
+            "-maxrate", f"{max_kbps}k",
+            "-bufsize", f"{vbv_kbps}k",
+            "-g", str(gop_frames),
+            "-keyint_min", str(gop_frames),
+            "-sc_threshold", "0",
+            "-bf", "2",
+        ]
+
+    if profile["color"] == "bt2020":
+        cmd += ["-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
+    else:
+        cmd += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
+
+    cmd += ["-movflags", "+faststart", out_path]
+    return cmd
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: render (Semantic GOP-DAG + Whole-Timeline Convex + LPT Pool)
+# ---------------------------------------------------------------------------
+def run_render_pipeline(
+    hw, input_path, output_path, profile_arg="auto", preset="auto",
+    cache_dir="", workers_override=0, encoder_override="", quiet=False
+):
+    if not hw["ffmpeg_bin"] or not hw["ffprobe_bin"]:
+        raise RuntimeError("ffmpeg and ffprobe are required for rendering.")
+    if not os.path.isfile(input_path):
+        raise FileNotFoundError(f"Input video not found: {input_path}")
+
+    encoder = encoder_override or hw["primary_encoder"]
+    if encoder == "none":
+        raise RuntimeError("No working video encoder passed live 1-frame probe.")
+
+    workers = workers_override if workers_override > 0 else hw["workers"]
+    enc_threads = max(1, hw["cores"] // max(1, workers)) if not hw["is_hw_encoder"] else hw["enc_threads"]
+
+    if not cache_dir:
+        cache_dir = os.environ.get(
+            "OMEGA_AUTO_CACHE_DIR",
+            os.path.join(os.path.expanduser("~"), ".cache", "omega-auto", "gop-dag"),
+        )
+    os.makedirs(cache_dir, exist_ok=True)
+    out_parent = os.path.dirname(os.path.abspath(output_path))
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
+
+    t_start = time.monotonic()
+
+    src_info = ffprobe_video(hw["ffprobe_bin"], input_path)
+    profile = resolve_profile(profile_arg, src_info)
+    gop_sec = 2
+    if src_info["duration"] > 2000.0:
+        gop_sec = max(2, int(math.ceil(src_info["duration"] / 1000.0)))
+    gop_frames = max(12, int(round(src_info["fps"] * gop_sec)))
+
+    with tempfile.TemporaryDirectory(prefix="omega_auto_render_") as tmpdir:
+        seg_dir = os.path.join(tmpdir, "segs")
+        os.makedirs(seg_dir, exist_ok=True)
+
+        # 1. Zero-reencode closed-GOP segmentation (video-only for clean timestamps)
+        seg_pattern = os.path.join(seg_dir, "gop_%04d.mp4")
+        subprocess.run(
+            [
+                hw["ffmpeg_bin"], "-y", "-hide_banner", "-v", "error",
+                "-i", input_path, "-an", "-c:v", "copy",
+                "-f", "segment", "-segment_time", str(gop_sec),
+                "-reset_timestamps", "1", seg_pattern,
+            ],
+            check=True,
+        )
+        seg_files = sorted(
+            os.path.join(seg_dir, f) for f in os.listdir(seg_dir) if f.endswith(".mp4")
+        )
+        if not seg_files:
+            raise RuntimeError("Segmentation produced 0 GOP segments.")
+        n_gops = len(seg_files)
+        if n_gops > 1024:
+            raise RuntimeError(f"Segmented GOP count ({n_gops}) exceeds MAX_GOPS=1024.")
+
+        # Extract audio track cleanly once (muxed lossless at final splice)
+        audio_path = ""
+        if src_info["has_audio"]:
+            audio_path = os.path.join(tmpdir, "audio.m4a")
+            r_aud = subprocess.run(
+                [
+                    hw["ffmpeg_bin"], "-y", "-hide_banner", "-v", "error",
+                    "-i", input_path, "-vn", "-c:a", "copy", audio_path,
+                ],
+                capture_output=True,
+            )
+            if r_aud.returncode != 0:
+                subprocess.run(
+                    [
+                        hw["ffmpeg_bin"], "-y", "-hide_banner", "-v", "error",
+                        "-i", input_path, "-vn", "-c:a", "aac", "-b:a", "192k", audio_path,
+                    ],
+                    check=True,
+                )
+
+        # 2. Fast elementary stream (mdat) SHA-256 + complexity scan
+        gop_meta = []
+        max_mdat = 1
+        for idx, sf in enumerate(seg_files):
+            m_sha, m_bytes = extract_mdat_sha256_and_size(sf)
+            if m_bytes > max_mdat:
+                max_mdat = m_bytes
+            gop_meta.append({
+                "index": idx,
+                "path": sf,
+                "mdat_sha256": m_sha,
+                "mdat_bytes": m_bytes,
+            })
+
+        weights = [
+            max(1, min(10000, int(round(g["mdat_bytes"] * 10000.0 / max_mdat))))
+            for g in gop_meta
+        ]
+        for g, w in zip(gop_meta, weights):
+            g["weight"] = w
+
+        # 3. Whole-Timeline Convex Bitrate Redistribution (pure-OM native brain!)
+        raw_alloc = solve_convex_bitrate(
+            weights, profile["target_kbps"], profile["min_kbps"], profile["max_kbps"]
+        )
+        tier_alloc, rd_grid = quantize_bitrate_tiers(
+            raw_alloc, profile["target_kbps"], profile["min_kbps"], profile["max_kbps"]
+        )
+
+        # 4. Content-Addressed Semantic GOP-DAG lookup + Hysteresis + Cold Folding
+        filter_ir = f"scale={profile.get('scale_to')}|color={profile['color']}|bd={profile['bit_depth']}|gf={gop_frames}"
+        cache_hits = 0
+        cold_fold_hits = 0
+        dirty_map = {}  # sem_id -> job dict
+
+        def make_sem_id(mdat_sha, kbps_val):
+            sem_src = (
+                f"omega-gop-v1|{mdat_sha}|{filter_ir}|"
+                f"{encoder}|{preset}|{profile['name']}|{kbps_val}"
+            )
+            return hashlib.sha256(sem_src.encode("utf-8")).hexdigest()
+
+        for g, r_kbps, t_kbps in zip(gop_meta, raw_alloc, tier_alloc):
+            g["raw_kbps"] = r_kbps
+            chosen_kbps = t_kbps
+            sem_id = make_sem_id(g["mdat_sha256"], chosen_kbps)
+            c_path = os.path.join(cache_dir, f"{sem_id}.mp4")
+
+            # Exact-tier hit first; else check perceptual tolerance band (±25%, <= 1.5 QP)
+            # so untouched GOPs never suffer spurious cache-busting on small creator edits!
+            hit_found = os.path.isfile(c_path) and os.path.getsize(c_path) > 0
+            if not hit_found:
+                for cand_kbps in sorted(rd_grid, key=lambda x: abs(x - r_kbps)):
+                    if cand_kbps == chosen_kbps:
+                        continue
+                    ratio = max(cand_kbps, r_kbps) / float(max(1, min(cand_kbps, r_kbps)))
+                    if ratio <= 1.25:
+                        alt_id = make_sem_id(g["mdat_sha256"], cand_kbps)
+                        alt_path = os.path.join(cache_dir, f"{alt_id}.mp4")
+                        if os.path.isfile(alt_path) and os.path.getsize(alt_path) > 0:
+                            chosen_kbps = cand_kbps
+                            sem_id = alt_id
+                            c_path = alt_path
+                            hit_found = True
+                            break
+
+            g["tier_kbps"] = chosen_kbps
+            g["sem_id"] = sem_id
+            g["cache_path"] = c_path
+
+            if hit_found:
+                cache_hits += 1
+                g["status"] = "CACHE_HIT"
+            elif sem_id in dirty_map:
+                cold_fold_hits += 1
+                g["status"] = "COLD_FOLD"
+            else:
+                g["status"] = "DIRTY"
+                dirty_map[sem_id] = g
+
+        # 5. LPT (Longest-Processing-Time-First) Dynamic Worker Pool!
+        # Sort unique dirty GOPs descending by complexity weight / byte size
+        # so the heaviest 4K60 combat GOPs launch first with ZERO pairwise barriers!
+        lpt_jobs = sorted(
+            dirty_map.values(),
+            key=lambda g: (-g["weight"], -g["mdat_bytes"], g["index"]),
+        )
+        dirty_encoded = len(lpt_jobs)
+
+        def encode_one_job(job):
+            tid = threading.get_ident()
+            tmp_out = f"{job['cache_path']}.tmp.{os.getpid()}.{tid}.mp4"
+            cmd = build_encode_cmd(
+                hw["ffmpeg_bin"],
+                job["path"],
+                tmp_out,
+                encoder,
+                preset,
+                profile,
+                job["tier_kbps"],
+                gop_frames,
+                enc_threads,
+                hw["vaapi_dev"],
+            )
+            try:
+                subprocess.run(cmd, check=True)
+                os.replace(tmp_out, job["cache_path"])
+            except Exception:
+                if os.path.exists(tmp_out):
+                    os.remove(tmp_out)
+                raise
+
+        if lpt_jobs:
+            pool_workers = max(1, min(workers, len(lpt_jobs)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=pool_workers) as pool:
+                futs = [pool.submit(encode_one_job, job) for job in lpt_jobs]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+
+        # 6. Zero-reencode lossless splice +faststart
+        concat_list = os.path.join(tmpdir, "concat.txt")
+        with open(concat_list, "w", encoding="utf-8") as cf:
+            for g in gop_meta:
+                safe_p = g["cache_path"].replace("'", "'\\''")
+                cf.write(f"file '{safe_p}'\n")
+
+        splice_cmd = [
+            hw["ffmpeg_bin"], "-y", "-hide_banner", "-v", "error",
+            "-f", "concat", "-safe", "0", "-i", concat_list,
+        ]
+        if audio_path and os.path.isfile(audio_path):
+            splice_cmd += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-shortest"]
+        else:
+            splice_cmd += ["-c", "copy"]
+        splice_cmd += ["-movflags", "+faststart", output_path]
+        subprocess.run(splice_cmd, check=True)
+
+    wall_sec = max(0.001, time.monotonic() - t_start)
+    out_info = ffprobe_video(hw["ffprobe_bin"], output_path)
+    render_fps = out_info["nb_frames"] / wall_sec if out_info["nb_frames"] > 0 else 0.0
+
+    receipt = {
+        "brain_mode": hw["brain_mode"],
+        "encoder": encoder,
+        "preset": preset,
+        "workers": workers,
+        "enc_threads": enc_threads,
+        "scheduler": "LPT_DYNAMIC_POOL",
+        "profile": profile["name"],
+        "target_kbps": profile["target_kbps"],
+        "total_gops": n_gops,
+        "cache_hits": cache_hits,
+        "cold_fold_hits": cold_fold_hits,
+        "dirty_encoded": dirty_encoded,
+        "min_alloc_kbps": min(raw_alloc),
+        "avg_alloc_kbps": round(sum(raw_alloc) / n_gops, 1),
+        "max_alloc_kbps": max(raw_alloc),
+        "min_tier_kbps": min(tier_alloc),
+        "avg_tier_kbps": round(sum(tier_alloc) / n_gops, 1),
+        "max_tier_kbps": max(tier_alloc),
+        "wall_sec": round(wall_sec, 3),
+        "render_fps": round(render_fps, 2),
+        "output_width": out_info["width"],
+        "output_height": out_info["height"],
+        "output_fps": round(out_info["fps"], 2),
+        "output_duration_sec": round(out_info["duration"], 3),
+        "output_frames": out_info["nb_frames"],
+        "output_size_mb": round(out_info["size_bytes"] / 1e6, 2),
+        "output_bitrate_kbps": round(out_info["bitrate_kbps"], 1),
+        "cache_dir": cache_dir,
+        "output_path": os.path.abspath(output_path),
+    }
+
+    if not quiet:
+        print("========================================================================")
+        print(" OMEGA-AUTO SEMANTIC GOP-DAG RENDER RECEIPT")
+        print("========================================================================")
+        print(f"BRAIN_MODE          : {receipt['brain_mode']}")
+        print(f"ENCODER             : {receipt['encoder']} (preset={receipt['preset']}, workers={receipt['workers']}x{receipt['enc_threads']}t, LPT dynamic pool)")
+        print(f"PROFILE             : {receipt['profile']} (target={receipt['target_kbps']} kbps)")
+        print(f"GOP_DAG             : total={receipt['total_gops']}  cache_hits={receipt['cache_hits']} (0.00 ms lossless)  cold_fold_hits={receipt['cold_fold_hits']}  dirty_encoded={receipt['dirty_encoded']}")
+        print(f"CONVEX_WATERFILL    : min={receipt['min_alloc_kbps']} kbps  avg={receipt['avg_alloc_kbps']} kbps  max={receipt['max_alloc_kbps']} kbps")
+        print(f"PERFORMANCE         : wall={receipt['wall_sec']:.3f}s  render_fps={receipt['render_fps']:.1f} fps")
+        print(f"OUTPUT_VERIFIED     : {receipt['output_width']}x{receipt['output_height']} @ {receipt['output_fps']} fps, {receipt['output_duration_sec']:.2f}s ({receipt['output_frames']} frames)")
+        print(f"OUTPUT_BITRATE      : {receipt['output_bitrate_kbps']/1000.0:.2f} Mbps ({receipt['output_size_mb']:.2f} MB) -> {receipt['output_path']}")
+    return receipt
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: bench-4k5m (Flagship 5-Minute 4K60 18,000-Frame Paired A/B)
+# ---------------------------------------------------------------------------
+def measure_psnr_ssim(ffmpeg_bin, ref_path, dist_path, start_sec, frames=120):
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-v", "info",
+        "-ss", f"{start_sec:.3f}", "-i", dist_path,
+        "-ss", f"{start_sec:.3f}", "-i", ref_path,
+        "-frames:v", str(frames),
+        "-lavfi", "[0:v][1:v]psnr;[0:v][1:v]ssim",
+        "-f", "null", "-",
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    psnr_avg = 0.0
+    ssim_all = 0.0
+    for line in r.stderr.splitlines():
+        m_p = re.search(r"PSNR\s+.*average:([0-9.]+|inf)", line)
+        if m_p:
+            psnr_avg = 99.99 if m_p.group(1) == "inf" else float(m_p.group(1))
+        m_s = re.search(r"SSIM\s+.*All:([0-9.]+)", line)
+        if m_s:
+            ssim_all = float(m_s.group(1))
+    return psnr_avg, ssim_all
+
+
+def cmd_bench_4k5m(hw, args):
+    out_dir = os.path.abspath("./bench-4k5m-out")
+    preset = "auto"
+    duration_sec = 300
+    workers_override = 0
+    encoder_override = ""
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--out-dir" and i + 1 < len(args):
+            out_dir = os.path.abspath(args[i + 1])
+            i += 2
+        elif a == "--preset" and i + 1 < len(args):
+            preset = args[i + 1]
+            i += 2
+        elif a == "--fast-ci":
+            preset = "ultrafast"
+            i += 1
+        elif a == "--duration" and i + 1 < len(args):
+            duration_sec = max(12, int(args[i + 1]))
+            i += 2
+        elif a == "--workers" and i + 1 < len(args):
+            workers_override = int(args[i + 1])
+            i += 2
+        elif a == "--encoder" and i + 1 < len(args):
+            encoder_override = args[i + 1]
+            i += 2
+        else:
+            raise ValueError(f"Unknown bench-4k5m flag: {a}")
+
+    if not hw["ffmpeg_bin"] or not hw["ffprobe_bin"]:
+        raise RuntimeError("ffmpeg and ffprobe are required for bench-4k5m.")
+
+    encoder = encoder_override or hw["primary_encoder"]
+    if preset == "auto":
+        preset = "fast" if hw["is_hw_encoder"] else "ultrafast"
+
+    os.makedirs(out_dir, exist_ok=True)
+    clips_dir = os.path.join(out_dir, "master_4k60_scenes")
+    os.makedirs(clips_dir, exist_ok=True)
+
+    n_gops = max(6, duration_sec // 2)
+    actual_dur = n_gops * 2
+    target_frames = actual_dur * 60
+
+    print("========================================================================")
+    print(f" OMEGA-AUTO FLAGSHIP 4K60 PAIRED A/B BENCHMARK ({actual_dur}.0s, {n_gops} GOPs, {target_frames:,} frames)")
+    print("========================================================================")
+    print(f"HOST       : {hw['os_detail']} | {hw['silicon']} | {hw['cores']} threads | {hw['ram_gb']} GB RAM")
+    print(f"ENCODER    : {encoder} (preset={preset}, hw_accel={hw['is_hw_encoder']}, workers={workers_override or hw['workers']})")
+    print(f"BRAIN_MODE : {hw['brain_mode']}")
+    print("[1/5] Synthesizing realistic 4K60 (3840x2160 @ 60fps) mezzanine scene archetypes...")
+
+    # Realistic multi-scene gaming/creator archetypes (fast lavfi, realistic mezzanine with high-detail 4K60 combat!)
+    scene_defs = {
+        "intro_card":   "color=c=0x0d1117:s=3840x2160:r=60:d=2,drawbox=x=240:y=860:w=3360:h=440:color=0x1f6feb@0.85:t=fill",
+        "lobby_ui_a":   "smptehdbars=s=3840x2160:r=60:d=2",
+        "lobby_ui_b":   "color=c=0x161b22:s=3840x2160:r=60:d=2,drawgrid=w=240:h=240:t=4:c=0x30363d",
+        "hud_inv":      "color=c=0x11161d:s=3840x2160:r=60:d=2,drawbox=x=120:y=120:w=1400:h=1920:color=0x21262d:t=fill,drawbox=x=1640:y=120:w=2080:h=1920:color=0x1b222c:t=fill",
+        "chapter_card": "color=c=0x090d12:s=3840x2160:r=60:d=2,drawbox=x=0:y=980:w=3840:h=200:color=0xf78166:t=fill",
+        "outro_card":   "color=c=0x0b0f14:s=3840x2160:r=60:d=2,drawbox=x=400:y=400:w=1200:h=675:color=0x238636:t=fill,drawbox=x=2240:y=400:w=1200:h=675:color=0x8957e5:t=fill",
+        "gameplay_mid": "zoneplate=s=3840x2160:r=60:d=2:ku=220:kv=220:kt=16:kt2=6",
+        "combat_a":     "testsrc2=s=3840x2160:r=60:d=2",
+        "combat_b":     "life=s=960x540:r=60:ratio=0.45:mold=4:life_color=0x00ffaa:death_color=0xff3355,scale=3840:2160:flags=bilinear",
+        "edit_new_a":   "life=s=960x540:r=60:ratio=0.42:seed=777:mold=4:life_color=0x33ccff:death_color=0xffaa00,scale=3840:2160:flags=bilinear",
+        "edit_new_b":   "testsrc2=s=3840x2160:r=60:d=2,hue=H=1.5",
+    }
+
+    # Assemble realistic creator timeline (n_gops x 2s = 300.0s, 18,000 frames)
+    # Pattern per 10-GOP (20s) chapter block (45% UI/menus, 20% mid, 35% high-action/combat):
+    #   0: chapter/intro, 1: lobby_ui_a, 2: lobby_ui_b, 3: hud_inv, 4-5: gameplay_mid,
+    #   6-7: combat_a, 8: combat_b (hardest 4K60!), 9: lobby_ui_a/outro
+    timeline = []
+    hard_combat_idx = -1
+    for idx in range(n_gops):
+        if idx == 0:
+            sc = "intro_card"
+        elif idx >= n_gops - 2:
+            sc = "outro_card"
+        else:
+            m = idx % 10
+            if m == 0:
+                sc = "chapter_card"
+            elif m in (1, 9):
+                sc = "lobby_ui_a"
+            elif m == 2:
+                sc = "lobby_ui_b"
+            elif m == 3:
+                sc = "hud_inv"
+            elif m in (4, 5):
+                sc = "gameplay_mid"
+            elif m in (6, 7):
+                sc = "combat_a"
+            else:
+                sc = "combat_b"
+                if hard_combat_idx < 0:
+                    hard_combat_idx = idx
+        timeline.append(sc)
+    if hard_combat_idx < 0:
+        hard_combat_idx = max(0, n_gops // 2)
+
+    # Creator edit: replace 5 GOPs (10 seconds) in the middle gameplay/highlight chapter
+    edit_count = min(5, max(1, n_gops // 10))
+    edit_start = min(max(1, (n_gops // 2) + 1), n_gops - edit_count - 1)
+    edited_timeline = list(timeline)
+    for k in range(edit_count):
+        edited_timeline[edit_start + k] = "edit_new_a" if k % 2 == 0 else "edit_new_b"
+
+    used_scenes = sorted(set(timeline) | set(edited_timeline))
+
+    def build_scene(name):
+        filt = scene_defs[name]
+        out_p = os.path.join(clips_dir, f"{name}.mp4")
+        if os.path.isfile(out_p) and os.path.getsize(out_p) > 0:
+            return name, out_p
+        tmp_p = out_p + ".tmp.mp4"
+        cmd = [
+            hw["ffmpeg_bin"], "-y", "-hide_banner", "-v", "error",
+            "-f", "lavfi", "-i", filt, "-t", "2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+            "-threads", "1",
+            "-g", "120", "-keyint_min", "120", "-sc_threshold", "0",
+            "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            tmp_p,
+        ]
+        subprocess.run(cmd, check=True)
+        os.replace(tmp_p, out_p)
+        return name, out_p
+
+    t_gen0 = time.monotonic()
+    scene_paths = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(hw["cores"], 4))) as pool:
+        for name, p in pool.map(build_scene, used_scenes):
+            scene_paths[name] = p
+    t_gen = time.monotonic() - t_gen0
+
+    src_mp4 = os.path.join(out_dir, f"source_4k60_{actual_dur}s.mp4")
+    edit_mp4 = os.path.join(out_dir, f"edited_4k60_{actual_dur}s.mp4")
+
+    def assemble_timeline(seq, out_mp4):
+        lst = out_mp4 + ".concat.txt"
+        with open(lst, "w", encoding="utf-8") as f:
+            for sc in seq:
+                sp = scene_paths[sc].replace("'", "'\\''")
+                f.write(f"file '{sp}'\n")
+        subprocess.run(
+            [
+                hw["ffmpeg_bin"], "-y", "-hide_banner", "-v", "error",
+                "-f", "concat", "-safe", "0", "-i", lst,
+                "-c", "copy", "-movflags", "+faststart", out_mp4,
+            ],
+            check=True,
+        )
+
+    assemble_timeline(timeline, src_mp4)
+    src_info = ffprobe_video(hw["ffprobe_bin"], src_mp4)
+    assemble_timeline(edited_timeline, edit_mp4)
+
+    print(
+        f"    Source verified: {src_info['width']}x{src_info['height']} @ {src_info['fps']:.1f} fps, "
+        f"{src_info['duration']:.1f}s ({src_info['nb_frames']:,} frames), "
+        f"{src_info['size_bytes']/1e6:.1f} MB ({src_info['bitrate_kbps']/1000.0:.1f} Mbps) [gen {t_gen:.1f}s]"
+    )
+
+    yt4k = dict(PROFILES["youtube4k"])
+    yt4k["key"] = "youtube4k"
+    yt4k["scale_to"] = None
+
+    # --- TEST 1: COLD FULL 5-MINUTE 4K60 RENDER ---
+    print("[2/5] Test 1 — Arm A (Traditional single-stream FFmpeg @ flat 68 Mbps)...")
+    arm_a_cold = os.path.join(out_dir, "arm_a_cold.mp4")
+    cmd_a_cold = build_encode_cmd(
+        hw["ffmpeg_bin"], src_mp4, arm_a_cold, encoder, preset, yt4k,
+        68000, 120, hw["cores"], hw["vaapi_dev"]
+    )
+    t0 = time.monotonic()
+    subprocess.run(cmd_a_cold, check=True)
+    a_cold_sec = max(0.001, time.monotonic() - t0)
+    a_cold_info = ffprobe_video(hw["ffprobe_bin"], arm_a_cold)
+    a_cold_fps = a_cold_info["nb_frames"] / a_cold_sec
+
+    print("[3/5] Test 1 — Arm B (Omega Semantic GOP-DAG + LPT Dynamic Pool + Convex 68 Mbps, 100% COLD cache)...")
+    cold_cache = os.path.join(out_dir, "omega_cache_bench")
+    if os.path.isdir(cold_cache):
+        shutil.rmtree(cold_cache)
+    arm_b_cold = os.path.join(out_dir, "arm_b_cold.mp4")
+    b_cold_rec = run_render_pipeline(
+        hw, src_mp4, arm_b_cold, profile_arg="youtube4k", preset=preset,
+        cache_dir=cold_cache, workers_override=workers_override,
+        encoder_override=encoder, quiet=True,
+    )
+
+    # --- TEST 2: CREATOR EDIT RE-EXPORT (10s = 5/150 GOPs edited) ---
+    print(f"[4/5] Test 2 — Creator Edit Re-Export ({edit_count}/{n_gops} GOPs edited = {edit_count*2}s)...")
+    arm_a_edit = os.path.join(out_dir, "arm_a_edit.mp4")
+    cmd_a_edit = build_encode_cmd(
+        hw["ffmpeg_bin"], edit_mp4, arm_a_edit, encoder, preset, yt4k,
+        68000, 120, hw["cores"], hw["vaapi_dev"]
+    )
+    t0 = time.monotonic()
+    subprocess.run(cmd_a_edit, check=True)
+    a_edit_sec = max(0.001, time.monotonic() - t0)
+    a_edit_info = ffprobe_video(hw["ffprobe_bin"], arm_a_edit)
+    a_edit_fps = a_edit_info["nb_frames"] / a_edit_sec
+
+    arm_b_edit = os.path.join(out_dir, "arm_b_edit.mp4")
+    b_edit_rec = run_render_pipeline(
+        hw, edit_mp4, arm_b_edit, profile_arg="youtube4k", preset=preset,
+        cache_dir=cold_cache, workers_override=workers_override,
+        encoder_override=encoder, quiet=True,
+    )
+
+    # --- QUALITY MEASUREMENT: Hardest 4K60 Action Scene PSNR & SSIM ---
+    print("[5/5] Measuring Hardest 4K60 Combat Scene PSNR & SSIM + writing receipts...")
+    hard_t = hard_combat_idx * 2.0
+    a_psnr, a_ssim = measure_psnr_ssim(hw["ffmpeg_bin"], src_mp4, arm_a_cold, hard_t, 120)
+    b_psnr, b_ssim = measure_psnr_ssim(hw["ffmpeg_bin"], src_mp4, arm_b_cold, hard_t, 120)
+
+    cold_speedup = a_cold_sec / max(0.001, b_cold_rec["wall_sec"])
+    edit_speedup = a_edit_sec / max(0.001, b_edit_rec["wall_sec"])
+    a_util_pct = (a_cold_info["bitrate_kbps"] / 68000.0) * 100.0
+    b_util_pct = (b_cold_rec["output_bitrate_kbps"] / 68000.0) * 100.0
+
+    ts_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    report = {
+        "timestamp_utc": ts_utc,
+        "hardware": {
+            "os": hw["os_detail"],
+            "arch": hw["arch"],
+            "silicon": hw["silicon"],
+            "cores": hw["cores"],
+            "ram_gb": hw["ram_gb"],
+            "gpus": hw["gpus"],
+            "encoder": encoder,
+            "preset": preset,
+            "workers": b_cold_rec["workers"],
+            "brain_mode": hw["brain_mode"],
+        },
+        "source": {
+            "width": src_info["width"],
+            "height": src_info["height"],
+            "fps": round(src_info["fps"], 2),
+            "duration_sec": round(src_info["duration"], 2),
+            "frames": src_info["nb_frames"],
+            "gops": n_gops,
+            "size_mb": round(src_info["size_bytes"] / 1e6, 2),
+        },
+        "test1_cold": {
+            "arm_a_wall_sec": round(a_cold_sec, 3),
+            "arm_a_fps": round(a_cold_fps, 2),
+            "arm_a_bitrate_mbps": round(a_cold_info["bitrate_kbps"] / 1000.0, 2),
+            "arm_a_yt_util_pct": round(a_util_pct, 1),
+            "arm_a_size_mb": round(a_cold_info["size_bytes"] / 1e6, 2),
+            "arm_b_wall_sec": b_cold_rec["wall_sec"],
+            "arm_b_fps": b_cold_rec["render_fps"],
+            "arm_b_bitrate_mbps": round(b_cold_rec["output_bitrate_kbps"] / 1000.0, 2),
+            "arm_b_yt_util_pct": round(b_util_pct, 1),
+            "arm_b_size_mb": b_cold_rec["output_size_mb"],
+            "arm_b_cold_fold_hits": b_cold_rec["cold_fold_hits"],
+            "arm_b_dirty_encoded": b_cold_rec["dirty_encoded"],
+            "cold_speedup_x": round(cold_speedup, 2),
+        },
+        "test2_creator_edit": {
+            "edited_gops": edit_count,
+            "total_gops": n_gops,
+            "arm_a_wall_sec": round(a_edit_sec, 3),
+            "arm_a_fps": round(a_edit_fps, 2),
+            "arm_b_wall_sec": b_edit_rec["wall_sec"],
+            "arm_b_fps": b_edit_rec["render_fps"],
+            "arm_b_cache_hits": b_edit_rec["cache_hits"],
+            "arm_b_dirty_encoded": b_edit_rec["dirty_encoded"],
+            "edit_speedup_x": round(edit_speedup, 2),
+        },
+        "hardest_combat_quality": {
+            "gop_index": hard_combat_idx,
+            "window_sec": f"{hard_t:.1f}-{hard_t+2.0:.1f}",
+            "arm_a_psnr_db": round(a_psnr, 3),
+            "arm_b_psnr_db": round(b_psnr, 3),
+            "delta_psnr_db": round(b_psnr - a_psnr, 3),
+            "arm_a_ssim": round(a_ssim, 5),
+            "arm_b_ssim": round(b_ssim, 5),
+            "delta_ssim": round(b_ssim - a_ssim, 5),
+        },
+    }
+
+    json_path = os.path.join(out_dir, "bench_4k5m_receipt.json")
+    md_path = os.path.join(out_dir, "bench_4k5m_receipt.md")
+    with open(json_path, "w", encoding="utf-8") as jf:
+        json.dump(report, jf, indent=2)
+
+    md = f"""# OMEGA-AUTO 4K60 Paired A/B Benchmark Receipt
+
+- **Timestamp (UTC)**: `{ts_utc}`
+- **Host**: `{hw['os_detail']}` (`{hw['arch']}`)
+- **Silicon**: `{hw['silicon']}` ({hw['cores']} threads, {hw['ram_gb']} GB RAM)
+- **GPU**: `{", ".join(hw['gpus'])}`
+- **Encoder / Preset**: `{encoder}` (`preset={preset}`, `workers={b_cold_rec['workers']}`, LPT dynamic pool)
+- **Brain Mode**: `{hw['brain_mode']}`
+- **Verified Source**: `{src_info['width']}x{src_info['height']} @ {src_info['fps']:.1f} fps`, `{src_info['duration']:.1f} s` (`{src_info['nb_frames']:,}` frames, `{n_gops}` closed 2s GOPs, `{src_info['size_bytes']/1e6:.1f} MB`)
+
+## Paired A/B Results (YouTube 4K60 68 Mbps Target)
+
+| Benchmark | Arm A (Traditional FFmpeg) | Arm B (Omega Semantic GOP-DAG + Convex) | Speedup / Delta |
+| :--- | :---: | :---: | :---: |
+| **Test 1: Cold Full Render** | `{a_cold_sec:.2f}s` (`{a_cold_fps:.1f}` fps) | `{b_cold_rec['wall_sec']:.2f}s` (`{b_cold_rec['render_fps']:.1f}` fps) | **`{cold_speedup:.2f}x`** (`{b_cold_rec['cold_fold_hits']}/{n_gops}` cold folds) |
+| **Test 2: Creator Edit ({edit_count}/{n_gops} GOPs)** | `{a_edit_sec:.2f}s` (`{a_edit_fps:.1f}` fps) | `{b_edit_rec['wall_sec']:.2f}s` (`{b_edit_rec['render_fps']:.1f}` fps) | **`{edit_speedup:.2f}x`** (`{b_edit_rec['cache_hits']}/{n_gops}` `0.00 ms` hits) |
+| **Output Bitrate / YT 68M Utilization** | `{a_cold_info['bitrate_kbps']/1000.0:.2f} Mbps` (`{a_util_pct:.1f}%`) | `{b_cold_rec['output_bitrate_kbps']/1000.0:.2f} Mbps` (`{b_util_pct:.1f}%`) | Convex range: `{b_cold_rec['min_alloc_kbps']/1000:.1f}–{b_cold_rec['max_alloc_kbps']/1000:.1f} Mbps` |
+| **Hardest 4K60 Combat PSNR (dB)** | `{a_psnr:.2f} dB` | `{b_psnr:.2f} dB` | **`{b_psnr - a_psnr:+.2f} dB`** |
+| **Hardest 4K60 Combat SSIM** | `{a_ssim:.5f}` | `{b_ssim:.5f}` | **`{b_ssim - a_ssim:+.5f}`** |
+"""
+    with open(md_path, "w", encoding="utf-8") as mf:
+        mf.write(md)
+
+    print("")
+    print(md)
+    print(f"Receipts written:\n  Markdown : {md_path}\n  JSON     : {json_path}")
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: probe / game / stream
+# ---------------------------------------------------------------------------
+def cmd_probe(hw, as_json=False):
+    if as_json:
+        print(json.dumps(hw, indent=2))
+        return
+    print("========================================================================")
+    print(" OMEGA-AUTO — ZERO-CONFIG UNIVERSAL HARDWARE & ENCODER DISCOVERY")
+    print("========================================================================")
+    print(f"OS                  : {hw['os']} ({hw['os_detail']})")
+    print(f"ARCH                : {hw['arch']}")
+    print(f"SILICON             : {hw['silicon']}")
+    print(f"CPU / CORES / RAM   : {hw['cpu_model']} | {hw['cores']} logical threads | {hw['ram_gb']} GB RAM")
+    print(f"GPU                 : {', '.join(hw['gpus'])}")
+    print(f"THERMAL / POWER     : {hw['thermal_power']}")
+    encs = ", ".join(hw["working_encoders"]) if hw["working_encoders"] else "none"
+    print(f"ENCODERS (LIVE 1f)  : {encs}")
+    print(f"SELECTED_PIPELINE   : encoder={hw['primary_encoder']} (hw={hw['is_hw_encoder']}) | LPT_workers={hw['workers']} x {hw['enc_threads']}t")
+    t_yes = [k for k, v in hw["tools"].items() if v]
+    t_no = [k for k, v in hw["tools"].items() if not v]
+    print(f"TOOLS_PRESENT       : {', '.join(t_yes) if t_yes else 'none'}")
+    print(f"TOOLS_ABSENT        : {', '.join(t_no) if t_no else 'none'}")
+    print(f"BRAIN_MODE          : {hw['brain_mode']}")
+    print("")
+    print("1-LINE RECOMMENDATIONS:")
+    print("  * Render any video (Semantic GOP-DAG + Convex Bitrate): ./omega-auto render input.mp4")
+    print("  * Flagship 5-min 4K60 A/B benchmark vs FFmpeg:          ./omega-auto bench-4k5m")
+    print("  * Anti-cheat-safe gaming profile (hw_writes=0):         ./omega-auto game")
+    print("  * Zero-bloat OBS/Twitch/YouTube stream profile:         ./omega-auto stream")
+    if hw["silicon_id"] in ("deck_lcd", "deck_oled"):
+        print("  * Steam Deck deep CBF + Vulkan layer:                   https://github.com/drakestapleton/omega-play")
+    elif hw["silicon_id"] == "dgx_spark":
+        print("  * DGX Spark Grace + GB10 native stack:                  https://github.com/drakestapleton/omega-mv")
+    elif hw["silicon_id"] == "apple_silicon":
+        print("  * Apple Silicon ARM64 optimizer engine:                 https://github.com/drakestapleton/omega-cpu-arm")
+    elif hw["silicon_id"] in ("ryzen_x3d", "intel_hybrid"):
+        print("  * x86-64 topology & ISA optimizer engine:               https://github.com/drakestapleton/omega-cpu-x86")
+
+
+def cmd_game(hw, as_json=False):
+    sid = hw["silicon_id"]
+    cores = hw["cores"]
+    if sid == "deck_oled":
+        profile = {
+            "profile": "deck-oled",
+            "power_cap_mw": 15000,
+            "refresh_hz": [45, 60, 90],
+            "recommended_hz": 45,
+            "topology": "Zen 2 4c/8t (OS on core 0, game on cores 1-3)",
+            "game_cpus": "1-7",
+            "launch_cmd": "taskset -c 1-7 %command%",
+            "ecosystem_repo": "https://github.com/drakestapleton/omega-play",
+        }
+    elif sid == "deck_lcd":
+        profile = {
+            "profile": "deck-lcd",
+            "power_cap_mw": 15000,
+            "refresh_hz": [40, 60],
+            "recommended_hz": 40,
+            "topology": "Zen 2 4c/8t (OS on core 0, game on cores 1-3)",
+            "game_cpus": "1-7",
+            "launch_cmd": "taskset -c 1-7 %command%",
+            "ecosystem_repo": "https://github.com/drakestapleton/omega-play",
+        }
+    elif sid == "ryzen_x3d":
+        half = max(1, cores // 2)
+        profile = {
+            "profile": "desktop-x3d",
+            "power_cap_mw": 120000,
+            "refresh_hz": [60, 120, 144, 240],
+            "recommended_hz": 144,
+            "topology": f"AMD Ryzen X3D Dual-CCD (game on V-Cache CCD0 cores 0-{half-1}, background on CCD1 {half}-{cores-1})",
+            "game_cpus": f"0-{half-1}",
+            "launch_cmd": f"taskset -c 0-{half-1} %command%",
+            "ecosystem_repo": "https://github.com/drakestapleton/omega-play",
+        }
+    elif sid == "intel_hybrid":
+        p_end = max(1, (cores * 2) // 3 - 1)
+        profile = {
+            "profile": "desktop-hybrid",
+            "power_cap_mw": 120000,
+            "refresh_hz": [60, 120, 144, 240],
+            "recommended_hz": 144,
+            "topology": f"Intel Hybrid (game on P-cores 0-{p_end}, background/OBS on E-cores)",
+            "game_cpus": f"0-{p_end}",
+            "launch_cmd": f"taskset -c 0-{p_end} %command%",
+            "ecosystem_repo": "https://github.com/drakestapleton/omega-play",
+        }
+    elif sid == "dgx_spark":
+        profile = {
+            "profile": "grace-x925",
+            "power_cap_mw": 120000,
+            "refresh_hz": [60, 120],
+            "recommended_hz": 60,
+            "topology": "NVIDIA Grace 20-core (primary workload on 10x Cortex-X925, background on 10x Cortex-A725)",
+            "game_cpus": "0-9",
+            "launch_cmd": "taskset -c 0-9 %command%",
+            "ecosystem_repo": "https://github.com/drakestapleton/omega-cpu-arm",
+        }
+    elif sid == "apple_silicon":
+        profile = {
+            "profile": "macos-apple-silicon",
+            "power_cap_mw": 0,
+            "refresh_hz": [60, 120],
+            "recommended_hz": 60,
+            "topology": "Apple Silicon Unified Memory (macOS Game Mode P-core QoS + Metal shader cache)",
+            "game_cpus": "auto-qos",
+            "launch_cmd": "MTL_HUD_ENABLED=0 %command%",
+            "ecosystem_repo": "https://github.com/drakestapleton/omega-cpu-arm",
+        }
+    else:
+        g_cpus = f"1-{cores-1}" if cores > 2 else f"0-{cores-1}"
+        profile = {
+            "profile": "linux-safe",
+            "power_cap_mw": 120000,
+            "refresh_hz": [60, 120],
+            "recommended_hz": 60,
+            "topology": f"Core-0 OS isolation (game threads on CPUs {g_cpus})",
+            "game_cpus": g_cpus,
+            "launch_cmd": f"taskset -c {g_cpus} %command%",
+            "ecosystem_repo": "https://github.com/drakestapleton/omega-play",
+        }
+
+    profile["anti_cheat_tier"] = "TIER_1_SAFE (zero injection, zero LD_PRELOAD, zero kernel modules)"
+    profile["actuator_mode"] = "DRY_RUN_READONLY"
+    profile["hw_writes"] = 0
+    profile["detected_silicon"] = hw["silicon"]
+
+    if as_json:
+        print(json.dumps(profile, indent=2))
+        return
+
+    print("========================================================================")
+    print(" OMEGA-AUTO GAMING PROFILE (Anti-Cheat Safe | DRY_RUN_READONLY | hw_writes=0)")
+    print("========================================================================")
+    print(f"SILICON         : {profile['detected_silicon']}")
+    print(f"PROFILE         : {profile['profile']} (power_cap_mw={profile['power_cap_mw']}, recommended_hz={profile['recommended_hz']} Hz)")
+    print(f"TOPOLOGY        : {profile['topology']}")
+    print(f"ANTI_CHEAT      : {profile['anti_cheat_tier']}")
+    print(f"STEAM_LAUNCH    : {profile['launch_cmd']}")
+    print(f"FULL_ENGINE     : {profile['ecosystem_repo']}")
+
+
+def cmd_stream(hw, as_json=False):
+    sid = hw["silicon_id"]
+    cores = hw["cores"]
+    enc = hw["primary_encoder"]
+
+    if sid == "ryzen_x3d":
+        half = max(1, cores // 2)
+        obs_iso = f"Pin OBS/encoder to non-V-Cache CCD1 (CPUs {half}-{cores-1}); keep game on CCD0 (0-{half-1})"
+    elif sid == "intel_hybrid":
+        e_start = max(1, (cores * 2) // 3)
+        obs_iso = f"Pin OBS/browser sources to E-cores (CPUs {e_start}-{cores-1}); keep game on P-cores"
+    elif sid == "dgx_spark":
+        obs_iso = "Pin OBS/capture to Cortex-A725 efficiency cluster (CPUs 10-19); keep main workload on X925 (0-9)"
+    elif sid == "apple_silicon":
+        obs_iso = "Use Apple VideoToolbox hardware media engine (zero GPU shader contention)"
+    else:
+        obs_iso = f"Reserve 1-2 background cores for OBS/audio; avoid oversubscribing {cores} logical threads"
+
+    vram_guard = "Reserve >= 1024 MB VRAM headroom for NVENC/VAAPI surfaces + compositor (drop replay cache before OOM)"
+    if enc in ("hevc_videotoolbox", "h264_videotoolbox"):
+        twitch_enc = "h264_videotoolbox"
+        yt_live_enc = "hevc_videotoolbox"
+    elif enc.endswith("_nvenc"):
+        twitch_enc = "h264_nvenc"
+        yt_live_enc = "av1_nvenc" if "av1_nvenc" in hw["working_encoders"] else "hevc_nvenc"
+    elif enc.endswith("_vaapi"):
+        twitch_enc = "h264_vaapi"
+        yt_live_enc = "hevc_vaapi" if "hevc_vaapi" in hw["working_encoders"] else "h264_vaapi"
+    elif enc.endswith("_qsv"):
+        twitch_enc = "h264_qsv"
+        yt_live_enc = "hevc_qsv" if "hevc_qsv" in hw["working_encoders"] else "h264_qsv"
+    else:
+        twitch_enc = "libx264"
+        yt_live_enc = "libx264"
+
+    stream_cfg = {
+        "detected_silicon": hw["silicon"],
+        "primary_encoder": enc,
+        "hw_accel": hw["is_hw_encoder"],
+        "obs_cpu_isolation": obs_iso,
+        "vram_guard": vram_guard,
+        "twitch_1080p60": {
+            "encoder": twitch_enc,
+            "bitrate_kbps": 8000,
+            "rate_control": "strict CBR (maxrate=8000k, bufsize=8000k)",
+            "gop_sec": 2,
+            "color": "BT.709 (yuv420p)",
+            "flags": f"-c:v {twitch_enc} -b:v 8000k -maxrate 8000k -bufsize 8000k -g 120 -bf 2 -color_primaries bt709 -color_trc bt709 -colorspace bt709",
+        },
+        "youtube_live_4k60": {
+            "encoder": yt_live_enc,
+            "bitrate_kbps": 51000,
+            "rate_control": "VBR (maxrate=56000k, bufsize=102000k)",
+            "gop_sec": 2,
+            "color": "BT.709 / BT.2020 HDR10",
+            "flags": f"-c:v {yt_live_enc} -b:v 51000k -maxrate 56000k -bufsize 102000k -g 120 -bf 2",
+        },
+        "youtube_vod_4k60": "./omega-auto render recording.mp4 --profile youtube4k",
+        "actuator_mode": "DRY_RUN_READONLY",
+        "hw_writes": 0,
+        "ecosystem_repo": "https://github.com/drakestapleton/omega-stream",
+    }
+
+    if as_json:
+        print(json.dumps(stream_cfg, indent=2))
+        return
+
+    print("========================================================================")
+    print(" OMEGA-AUTO STREAMER PROFILE (Zero-Bloat | DRY_RUN_READONLY | hw_writes=0)")
+    print("========================================================================")
+    print(f"SILICON         : {stream_cfg['detected_silicon']}")
+    print(f"ENCODER         : {stream_cfg['primary_encoder']} (hw_accel={stream_cfg['hw_accel']})")
+    print(f"CPU_ISOLATION   : {stream_cfg['obs_cpu_isolation']}")
+    print(f"VRAM_GUARD      : {stream_cfg['vram_guard']}")
+    print(f"TWITCH_1080P60  : {stream_cfg['twitch_1080p60']['flags']}")
+    print(f"YT_LIVE_4K60    : {stream_cfg['youtube_live_4k60']['flags']}")
+    print(f"YT_VOD_4K60     : {stream_cfg['youtube_vod_4k60']}")
+    print(f"FULL_ENGINE     : {stream_cfg['ecosystem_repo']}")
+
+
+def print_usage():
+    print(
+        """OMEGA-AUTO — Zero-Config Universal Front Door to the Omega Optimizer Fleet
+
+Usage:
+  ./omega-auto [probe] [--json]
+      Auto-detect OS, silicon, GPU, live-probed hardware video encoders, and optimal settings.
+
+  ./omega-auto render INPUT.mp4 [OUTPUT.mp4] [OPTIONS]
+      Semantic GOP-DAG (SHA-256) + Whole-Timeline Convex Bitrate Redistribution + LPT Worker Pool.
+      Options:
+        --profile auto|youtube4k|youtube4khdr|youtube1440|youtube1080|twitch
+        --preset auto|ultrafast|superfast|fast|medium|quality
+        --cache-dir DIR
+        --workers N
+        --encoder ENC
+        --json-out FILE
+
+  ./omega-auto bench-4k5m [OPTIONS]
+      Flagship 5-minute (300.0s, 150 GOPs, 18,000 frames) 4K60 Paired A/B Benchmark
+      comparing Traditional FFmpeg vs Omega Semantic GOP-DAG (Cold + 10s Creator Edit).
+      Options:
+        --out-dir DIR
+        --preset auto|ultrafast|superfast|fast|medium
+        --fast-ci
+        --duration SEC   (default: 300)
+        --workers N
+        --encoder ENC
+
+  ./omega-auto game [--json]
+      Anti-cheat-safe zero-config gaming profile (Steam Deck / X3D / Intel Hybrid / Grace / Mac).
+
+  ./omega-auto stream [--json]
+      Zero-bloat OBS/Twitch/YouTube Live streaming profile + VRAM guard + encoder flags.
+"""
+    )
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] == "probe":
+        hw = probe_hardware()
+        cmd_probe(hw, as_json=("--json" in argv))
+        return 0
+    cmd = argv[0]
+    rest = argv[1:]
+    if cmd in ("-h", "--help", "help"):
+        print_usage()
+        return 0
+    if cmd == "game":
+        hw = probe_hardware(need_encoders=False)
+        cmd_game(hw, as_json=("--json" in rest))
+        return 0
+    if cmd == "stream":
+        hw = probe_hardware()
+        cmd_stream(hw, as_json=("--json" in rest))
+        return 0
+    if cmd == "render":
+        if not rest or rest[0].startswith("--"):
+            print("ERROR: render requires INPUT.mp4", file=sys.stderr)
+            return 2
+        in_path = rest[0]
+        idx = 1
+        out_path = ""
+        if idx < len(rest) and not rest[idx].startswith("--"):
+            out_path = rest[idx]
+            idx += 1
+        else:
+            stem, _ = os.path.splitext(in_path)
+            out_path = f"{stem}.omega.mp4"
+
+        profile_arg = "auto"
+        preset = "auto"
+        cache_dir = ""
+        workers_ov = 0
+        encoder_ov = ""
+        json_out = ""
+        while idx < len(rest):
+            a = rest[idx]
+            if a == "--profile" and idx + 1 < len(rest):
+                profile_arg = rest[idx + 1]
+                idx += 2
+            elif a == "--preset" and idx + 1 < len(rest):
+                preset = rest[idx + 1]
+                idx += 2
+            elif a == "--cache-dir" and idx + 1 < len(rest):
+                cache_dir = rest[idx + 1]
+                idx += 2
+            elif a == "--workers" and idx + 1 < len(rest):
+                workers_ov = int(rest[idx + 1])
+                idx += 2
+            elif a == "--encoder" and idx + 1 < len(rest):
+                encoder_ov = rest[idx + 1]
+                idx += 2
+            elif a == "--json-out" and idx + 1 < len(rest):
+                json_out = rest[idx + 1]
+                idx += 2
+            else:
+                print(f"ERROR: unknown render argument: {a}", file=sys.stderr)
+                return 2
+
+        hw = probe_hardware()
+        rec = run_render_pipeline(
+            hw, in_path, out_path,
+            profile_arg=profile_arg, preset=preset,
+            cache_dir=cache_dir, workers_override=workers_ov,
+            encoder_override=encoder_ov,
+        )
+        if json_out:
+            with open(json_out, "w", encoding="utf-8") as jf:
+                json.dump(rec, jf, indent=2)
+        return 0
+    if cmd == "bench-4k5m":
+        hw = probe_hardware()
+        cmd_bench_4k5m(hw, rest)
+        return 0
+
+    print(f"ERROR: unknown subcommand '{cmd}'. Run ./omega-auto --help", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+__OMEGA_AUTO_PY__
