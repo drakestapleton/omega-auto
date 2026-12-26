@@ -148,4 +148,4 @@ sh gate.sh
 
 ## License
 
-Apache-2.0 (see [LICENSE](LICENSE)).
+[MIT License](LICENSE).

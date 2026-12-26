@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 <#
 .SYNOPSIS
     OMEGA-AUTO Windows Launcher — Zero-Config Universal Optimizer Front Door.

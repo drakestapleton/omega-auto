@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 # omega-auto — Zero-Config Universal Front Door to the Omega Optimizer Fleet
 # Works out of the box on macOS, Linux x86-64, Linux ARM64, DGX Spark,
 # Steam Deck / SteamOS, and WSL2 with zero manual setup.
@@ -135,7 +135,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 exec python3 - "$@" <<'__OMEGA_AUTO_PY__'
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 import concurrent.futures
 import datetime
 import hashlib
